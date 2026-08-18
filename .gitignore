@@ -1,3 +1,9 @@
 .vs/
 screenshots/
 .svn/
+
+node_modules/
+test-results/
+playwright-report/
+test/.auth/
+.DS_Store
