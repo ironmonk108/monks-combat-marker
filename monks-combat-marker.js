@@ -37,7 +37,7 @@ export let patchFunc = (prop, func, type = "WRAPPER") => {
     }
     if (game.modules.get("lib-wrapper")?.active) {
         try {
-            libWrapper.register("monks-enhanced-journal", prop, func, type);
+            libWrapper.register("monks-combat-marker", prop, func, type);
         } catch (e) {
             nonLibWrapper();
         }
