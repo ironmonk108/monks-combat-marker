@@ -49,8 +49,53 @@ export let patchFunc = (prop, func, type = "WRAPPER") => {
 export class MonksCombatMarker {
     static _setting = {};
 
+    static LEGACY_ANIMATION_MAP = {
+        none: "mcm-none",
+        clockwise: "mcm-clockwise",
+        counterclockwise: "mcm-counterclockwise",
+        pulse: "mcm-pulse",
+        fadein: "mcm-fadein",
+        fadeout: "mcm-fadeout"
+    };
+
+    static registerAnimations(combatSettings) {
+        const interval = setting("token-highlight-animate");
+        const spin = interval * 0.0573;      // legacy interval -> revolutions per minute
+        const pulseSpeed = interval * 0.3;   // legacy interval -> pulses per minute
+        const noPulse = { speed: 0, min: 1, max: 1 };
+        const anims = {
+            "mcm-none": { label: "MonksCombatMarker.animation.none", config: { spin: 0, pulse: { ...noPulse } } },
+            "mcm-clockwise": { label: "MonksCombatMarker.animation.clockwise", config: { spin, pulse: { ...noPulse } } },
+            "mcm-counterclockwise": { label: "MonksCombatMarker.animation.counterclockwise", config: { spin: -spin, pulse: { ...noPulse } } },
+            "mcm-pulse": { label: "MonksCombatMarker.animation.pulse", config: { spin: 0, pulse: { speed: pulseSpeed, min: 0.85, max: 1.15 } } },
+            "mcm-fadein": { label: "MonksCombatMarker.animation.fadein", config: { spin: 0, pulse: { ...noPulse }, mcmFade: "in", mcmPeriod: Math.max(60000 / Math.max(pulseSpeed, 1), 500) } },
+            "mcm-fadeout": { label: "MonksCombatMarker.animation.fadeout", config: { spin: 0, pulse: { ...noPulse }, mcmFade: "out", mcmPeriod: Math.max(60000 / Math.max(pulseSpeed, 1), 500) } }
+        };
+        for (const [id, data] of Object.entries(anims))
+            combatSettings.addTurnMarkerAnimation(id, { id, ...data });
+    }
+
     static init() {
         registerSettings();
+
+        patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.animate", function (wrapped, ...args) {
+            wrapped.call(this, ...args);
+            const fade = this.animation?.mcmFade;
+            if (!fade) return;
+            const period = this.animation.mcmPeriod ?? 4000;
+            const p = (canvas.app.ticker.lastTime % period) / period;   // 0..1 cycle progress
+            if (fade === "out") {
+                // Grow from nothing to 7/6 size; fade alpha out over the last sixth.
+                const s = p * (7 / 6);
+                this.scale.set(s);
+                this.alpha = s <= 1 ? 1 : Math.max(1 - ((s - 1) * 6), 0);
+            } else {
+                // Appear faded-in at full size, then shrink to nothing.
+                const s = 1 - p;
+                this.scale.set(s);
+                this.alpha = s > (5 / 6) ? (1 - s) * 6 : 1;
+            }
+        });
     }
 
     static async ready() {
@@ -139,6 +184,10 @@ export class MonksCombatMarker {
 
 Hooks.once('init', MonksCombatMarker.init);
 Hooks.on("ready", MonksCombatMarker.ready);
+
+Hooks.on("initializeCombatConfiguration", (combatSettings) => {
+    MonksCombatMarker.registerAnimations(combatSettings);
+});
 
 Hooks.on("updateSetting", (setting, data, options, userid) => {
     if (setting.key.startsWith("monks-combat-marker")) {
