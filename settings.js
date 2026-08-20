@@ -42,8 +42,7 @@ export const registerSettings = function () {
 		config: true,
 		default: "modules/monks-combat-marker/markers/marker02.webp",
 		type: String,
-		filePicker: "imagevideo",
-		requiresReload: true
+		filePicker: "imagevideo"
 	});
 	game.settings.register(modulename, "token-highlight-picture-hostile", {
 		name: i18n("MonksCombatMarker.token-highlight-picture-hostile.name"),
@@ -52,8 +51,7 @@ export const registerSettings = function () {
 		config: true,
 		default: "modules/monks-combat-marker/markers/marker01.webp",
 		type: String,
-		filePicker: "imagevideo",
-		requiresReload: true
+		filePicker: "imagevideo"
 	});
 	game.settings.register(modulename, "token-highlight-picture-neutral", {
 		name: i18n("MonksCombatMarker.token-highlight-picture-neutral.name"),
@@ -62,8 +60,7 @@ export const registerSettings = function () {
 		config: true,
 		default: "modules/monks-combat-marker/markers/marker05.webp",
 		type: String,
-		filePicker: "imagevideo",
-		requiresReload: true
+		filePicker: "imagevideo"
 	});
 	game.settings.register(modulename, "token-highlight-scale", {
 		name: i18n("MonksCombatMarker.token-highlight-scale.name"),
@@ -76,8 +73,7 @@ export const registerSettings = function () {
 			min: 1,
 			max: 2,
 			step: 0.1
-		},
-		requiresReload: true
+		}
 	});
 	game.settings.register(modulename, "token-combat-animation", {
 		name: i18n("MonksCombatMarker.token-combat-animation.name"),

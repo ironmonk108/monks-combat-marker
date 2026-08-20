@@ -37,7 +37,7 @@ export let patchFunc = (prop, func, type = "WRAPPER") => {
     }
     if (game.modules.get("lib-wrapper")?.active) {
         try {
-            libWrapper.register("monks-enhanced-journal", prop, func, type);
+            libWrapper.register("monks-combat-marker", prop, func, type);
         } catch (e) {
             nonLibWrapper();
         }
@@ -48,29 +48,139 @@ export let patchFunc = (prop, func, type = "WRAPPER") => {
 
 export class MonksCombatMarker {
     static _setting = {};
-    static markerCache = {};
 
-    static init() {
-        registerSettings();
+    static _drawingToken = null;
 
-        patchFunc("Token.prototype._onDragStart", function (wrapped, ...args) {
-            wrapped.call(this, ...args);
+    static suppressed = new Set();
 
-            if (this._original?.combatMarker?.transform != undefined) {
-                this._original.combatMarker.visible = false;
-            }
-        });
+    /** Spec resolution order: core CUSTOM > legacy module flags > module per-disposition settings > core world settings. */
+    static effectiveDefaults(base, tokenDoc) {
+        if (tokenDoc.turnMarker?.mode === CONST.TOKEN_TURN_MARKER_MODES.CUSTOM) return base;
+        const bydispo = (friendly, hostile, neutral) =>
+            tokenDoc.disposition === 1 ? friendly : tokenDoc.disposition === -1 ? hostile : neutral;
+        const flagSrc = tokenDoc.getFlag("monks-combat-marker", "token-highlight");
+        const flagAnim = tokenDoc.getFlag("monks-combat-marker", "token-combat-animation");
+        const src = flagSrc
+            || bydispo(setting("token-highlight-picture"), setting("token-highlight-picture-hostile"), setting("token-highlight-picture-neutral"))
+            || base.src;
+        const legacyAnim = flagAnim
+            || bydispo(setting("token-combat-animation"), setting("token-combat-animation-hostile"), setting("token-combat-animation-neutral"));
+        const animation = MonksCombatMarker.LEGACY_ANIMATION_MAP[legacyAnim] ?? legacyAnim ?? base.animation;
+        let resolvedSrc = src;
+        if (resolvedSrc?.startsWith("modules/monks-combat-marker/markers/marker") && resolvedSrc.endsWith("png"))
+            resolvedSrc = resolvedSrc.substring(0, resolvedSrc.length - 3) + "webp";
+        return { ...base, src: resolvedSrc, animation };
+    }
 
-        patchFunc("Token.prototype._onDragEnd", function (wrapped, ...args) {
-            wrapped.call(this, ...args);
-
-            if (this._original?.combatMarker?.transform != undefined) {
-                this._original.combatMarker.visible = this._original.isVisible && !MonksCombatMarker.isDefeated(this._original);
+    static injectConfigGetter() {
+        const proto = foundry.data.CombatConfiguration.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, "turnMarker");
+        if (!desc?.get) { error("CombatConfiguration#turnMarker getter not found; per-disposition defaults disabled"); return; }
+        const original = desc.get;
+        Object.defineProperty(proto, "turnMarker", {
+            ...desc,
+            get() {
+                const base = original.call(this);
+                const token = MonksCombatMarker._drawingToken;
+                if (!token) return base;
+                try { return MonksCombatMarker.effectiveDefaults(base, token.document); }
+                catch (err) { error(err); return base; }
             }
         });
     }
 
+    static LEGACY_ANIMATION_MAP = {
+        none: "mcm-none",
+        clockwise: "mcm-clockwise",
+        counterclockwise: "mcm-counterclockwise",
+        pulse: "mcm-pulse",
+        fadein: "mcm-fadein",
+        fadeout: "mcm-fadeout"
+    };
+
+    static registerAnimations(combatSettings) {
+        const interval = setting("token-highlight-animate");
+        const spin = interval * 0.0573;      // legacy interval -> revolutions per minute
+        const pulseSpeed = interval * 0.3;   // legacy interval -> pulses per minute
+        const noPulse = { speed: 0, min: 1, max: 1 };
+        // interval === 0 means "no animation" (per spec); fadein/fadeout must not ramp
+        // over the mcmPeriod clamp's fallback rate when the user has selected speed 0 —
+        // omit mcmFade/mcmPeriod entirely so they behave as static markers.
+        const fadeKeys = dir => interval === 0 ? {} : { mcmFade: dir, mcmPeriod: Math.max(60000 / Math.max(pulseSpeed, 1), 500) };
+        const anims = {
+            "mcm-none": { label: "MonksCombatMarker.animation.none", config: { spin: 0, pulse: { ...noPulse } } },
+            "mcm-clockwise": { label: "MonksCombatMarker.animation.clockwise", config: { spin, pulse: { ...noPulse } } },
+            "mcm-counterclockwise": { label: "MonksCombatMarker.animation.counterclockwise", config: { spin: -spin, pulse: { ...noPulse } } },
+            "mcm-pulse": { label: "MonksCombatMarker.animation.pulse", config: { spin: 0, pulse: { speed: pulseSpeed, min: 0.85, max: 1.15 } } },
+            "mcm-fadein": { label: "MonksCombatMarker.animation.fadein", config: { spin: 0, pulse: { ...noPulse }, ...fadeKeys("in") } },
+            "mcm-fadeout": { label: "MonksCombatMarker.animation.fadeout", config: { spin: 0, pulse: { ...noPulse }, ...fadeKeys("out") } }
+        };
+        for (const [id, data] of Object.entries(anims))
+            combatSettings.addTurnMarkerAnimation(id, { id, ...data });
+    }
+
+    static init() {
+        registerSettings();
+
+        try {
+            MonksCombatMarker.injectConfigGetter();
+        } catch (err) { error(err); }
+
+        try {
+            patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.draw", async function (wrapped, ...args) {
+                // Config resolution inside draw() is synchronous (before its first await),
+                // so setting the context here and clearing in finally is safe even with
+                // concurrent draws — see spec "Getter-wrapping subtlety" risk.
+                MonksCombatMarker._drawingToken = this.token;
+                try { return await wrapped.call(this, ...args); }
+                finally { MonksCombatMarker._drawingToken = null; }
+            });
+        } catch (err) { error(err); }
+
+        try {
+            patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.animate", function (wrapped, ...args) {
+                wrapped.call(this, ...args);
+                const fade = this.animation?.mcmFade;
+                if (!fade) return;
+                const period = this.animation.mcmPeriod ?? 4000;
+                const p = (canvas.app.ticker.lastTime % period) / period;   // 0..1 cycle progress
+                if (fade === "out") {
+                    // Grow from nothing to 7/6 size; fade alpha out over the last sixth.
+                    const s = p * (7 / 6);
+                    this.scale.set(s);
+                    this.alpha = s <= 1 ? 1 : Math.max(1 - ((s - 1) * 6), 0);
+                } else {
+                    // Appear faded-in at full size, then shrink to nothing.
+                    const s = 1 - p;
+                    this.scale.set(s);
+                    this.alpha = s > (5 / 6) ? (1 - s) * 6 : 1;
+                }
+            });
+        } catch (err) { error(err); }
+
+        try {
+            patchFunc("foundry.canvas.placeables.Token.prototype._refreshSize", function (wrapped, ...args) {
+                wrapped.call(this, ...args);
+                if (this.turnMarker?.mesh) {
+                    const scale = MonksCombatMarker.effectiveScale(this.document);
+                    this.turnMarker.mesh.width = this.turnMarker.mesh.height = this.externalRadius * 2 * scale;
+                }
+            });
+        } catch (err) { error(err); }
+
+        try {
+            patchFunc("foundry.canvas.placeables.Token.prototype._refreshTurnMarker", function (wrapped, ...args) {
+                wrapped.call(this, ...args);
+                if (!this.turnMarker) return;
+                const hide = MonksCombatMarker.suppressed.has(this.id) || MonksCombatMarker.isDefeated(this);
+                this.turnMarker.visible = !hide;
+            });
+        } catch (err) { error(err); }
+    }
+
     static async ready() {
+        game.modules.get("monks-combat-marker").api = MonksCombatMarker;
+
         MonksCombatMarker._setting["token-highlight-animate"] = setting("token-highlight-animate");
         MonksCombatMarker._setting["token-combat-animation"] = setting("token-combat-animation");
         MonksCombatMarker._setting["token-combat-animation-hostile"] = setting("token-combat-animation-hostile");
@@ -80,25 +190,6 @@ export class MonksCombatMarker {
         if (!setting("transfer-settings") && game.user.isGM && game.modules.get("monks-little-details")?.active) {
             MonksCombatMarker.transferSettings();
         }
-    }
-
-    static tokenHighlightScale(token) {
-        let scale = foundry.utils.getProperty(token.document.flags, "monks-combat-marker.token-highlight-scale") || setting("token-highlight-scale");
-        return token.document.texture.scaleX < 1 ? scale * token.document.texture.scaleX : scale;
-    }
-
-    static tokenHighlightAnimation(token) {
-        let animation = foundry.utils.getProperty(token.document.flags, "monks-combat-marker.token-combat-animation");
-        if (!animation) {
-            switch (token.document.disposition) {
-                case 1: animation = setting('token-combat-animation'); break;
-                case -1: animation = setting('token-combat-animation-hostile'); break;
-                case 0:
-                default:
-                    animation = setting('token-combat-animation-neutral'); break;
-            }
-        }
-        return animation || "none";
     }
 
     static async transferSettings() {
@@ -113,11 +204,14 @@ export class MonksCombatMarker {
             return value;
         }
         let setSetting = async function (name) {
-            let oldChange = game.settings.settings.get(`monks-combat-marker.${name}`).onChange;
-            game.settings.settings.get(`monks-combat-marker.${name}`).onChange = null;
+            const markerSetting = game.settings.settings.get(`monks-combat-marker.${name}`);
+            if (!markerSetting) return;
+            if (!game.settings.storage.get("world")?.getSetting?.(`monks-little-details.${name}`)) return;
+            const oldChange = markerSetting.onChange;
+            markerSetting.onChange = null;
             let value = swapFilename(game.settings.get("monks-little-details", name), name);
             await game.settings.set("monks-combat-marker", name, value);
-            game.settings.settings.get(`monks-combat-marker.${name}`).onChange = oldChange;
+            markerSetting.onChange = oldChange;
         }
 
         await setSetting("token-highlight-remove");
@@ -169,400 +263,108 @@ export class MonksCombatMarker {
         return (token && (token.combatant && token.combatant.defeated) || !!token.actor?.statuses.has(CONFIG.specialStatusEffects.DEFEATED));
     }
 
-    static toggleTurnMarker(token, visible) {
-        if (token && token.preventMarker !== true) {
-            if (token?.combatMarker?.transform == undefined || token?.combatMarker?.destroyed) {
-                let highlightFile = token.document.getFlag('monks-combat-marker', 'token-highlight');
-                if (!highlightFile) {
-                    switch (token.document.disposition) {
-                        case 1: highlightFile = setting("token-highlight-picture"); break;
-                        case -1: highlightFile = setting("token-highlight-picture-hostile"); break;
-                        case 0:
-                        default:
-                            highlightFile = setting("token-highlight-picture-neutral"); break;
-                    }
-                }
-                highlightFile = highlightFile || "";
-                if (highlightFile.startsWith("modules/monks-combat-marker/markers/marker") && highlightFile.endsWith("png"))
-                    highlightFile = highlightFile.substring(0, highlightFile.length - 3) + "webp";
-
-                const setHighlight = (tex) => { //"modules/monks-combat-marker/img/chest.png"
-                    if (token.combatMarker != undefined) {
-                        token.combatMarker.destroy();
-                    }
-                    const markericon = new PIXI.Sprite(tex);
-                    if (highlightFile.endsWith('webm') && tex?.baseTexture?.resource?.source) {
-                        tex.baseTexture.resource.source.autoplay = true;
-                        tex.baseTexture.resource.source.loop = true;
-                        tex.baseTexture.resource.source.muted = true;
-                        try {
-                            tex.baseTexture.resource.source.play();
-                        } catch {
-                            window.setTimeout(function () { try { tex.baseTexture.resource.source.play(); } catch { } }, 100);
-                        }
-                    }
-                    markericon.pivot.set(markericon.width / 2, markericon.height / 2);//.set(-(token.w / 2), -(token.h / 2));
-                    const scale = MonksCombatMarker.tokenHighlightScale(token);
-                    const size = Math.max(token.w, token.h) * scale;
-                    markericon.width = markericon.height = size;
-                    markericon.position.set(token.x + (token.w / 2), token.y + (token.h / 2));
-                    markericon.alpha = 0.8;
-                    markericon.pulse = { value: null, dir: 1 };
-                    token.combatMarker = markericon;
-                    canvas.regions.combatmarkers.addChild(token.combatMarker);
-                    token.combatMarker.visible = visible && token.isVisible && !MonksCombatMarker.isDefeated(token);
-                    token.combatMarker._visible = visible;
-                }
-
-                if (MonksCombatMarker.markerCache[highlightFile] && !MonksCombatMarker.markerCache[highlightFile]?.baseTexture?.destroyed)
-                    setHighlight(MonksCombatMarker.markerCache[highlightFile]);
-                else {
-                    loadTexture(highlightFile).then((tex) => {
-                        setHighlight(tex);
-                        MonksCombatMarker.markerCache[highlightFile] = tex
-                    });
-                }
-            } else {
-                token.combatMarker.visible = visible && token.isVisible && !MonksCombatMarker.isDefeated(token);
-                token.combatMarker._visible = visible;
-                const scale = MonksCombatMarker.tokenHighlightScale(token);
-                const size = Math.max(token.w, token.h) * scale;
-                token.combatMarker.width = token.combatMarker.height = size;
-                token.combatMarker.alpha = 0.8;
-            }
-
-            if (visible)
-                MonksCombatMarker.turnMarkerAnim[token.id] = token;
-            else
-                delete MonksCombatMarker.turnMarkerAnim[token.id];
-
-            if (setting('token-highlight-animate') > 0) {
-                if (!MonksCombatMarker._animate && Object.keys(MonksCombatMarker.turnMarkerAnim).length != 0) {
-                    MonksCombatMarker._animate = MonksCombatMarker.animateMarkers.bind(this);
-                    canvas.app.ticker.add(MonksCombatMarker._animate);
-                } else if (MonksCombatMarker._animate != undefined && Object.keys(MonksCombatMarker.turnMarkerAnim).length == 0) {
-                    canvas.app.ticker.remove(MonksCombatMarker._animate);
-                    delete MonksCombatMarker._animate;
-                }
-            }
-        }
+    static effectiveScale(tokenDoc) {
+        let scale = tokenDoc.getFlag("monks-combat-marker", "token-highlight-scale")
+            || setting("token-highlight-scale") || 1.5;
+        if (tokenDoc.texture.scaleX < 1) scale *= tokenDoc.texture.scaleX;   // parity with v12 behavior
+        return scale;
     }
 
-    static clearTurnMarker() {
-        MonksCombatMarker.turnMarkerAnim = {};
-        canvas.app.ticker.remove(MonksCombatMarker._animate);
-        delete MonksCombatMarker._animate;
-    }
-
-    static removeTurnMarker(token) {
-        if (token == undefined)
-            return;
-
-        if (token?.combatMarker) {
-            token.combatMarker.destroy();
-            delete token.combatMarker;
-        }
-        delete MonksCombatMarker.turnMarkerAnim[token.id];
-
-        if (Object.keys(MonksCombatMarker.turnMarkerAnim).length == 0) {
-            canvas.app.ticker.remove(MonksCombatMarker._animate);
-            delete MonksCombatMarker._animate;
-        }
-    }
-
-    static animateMarkers(dt) {
-        let interval = setting('token-highlight-animate');
-        for (const token of Object.values(MonksCombatMarker.turnMarkerAnim)) {
-            if (token?.combatMarker?.transform) {
-                let delta = interval / 10000;
-                try {
-                    let animation = MonksCombatMarker.tokenHighlightAnimation(token);
-                    if (animation == 'clockwise') {
-                        token.combatMarker.rotation += (delta * dt);
-                        if (token.combatMarker.rotation > (Math.PI * 2))
-                            token.combatMarker.rotation = token.combatMarker.rotation - (Math.PI * 2);
-                    }
-                    else if (animation == 'counterclockwise') {
-                        token.combatMarker.rotation -= (delta * dt);
-                    }
-                    else if (animation == 'pulse') {
-                        let tokenscale = MonksCombatMarker.tokenHighlightScale(token);
-                        let change = tokenscale / 6;
-                        const maxval = tokenscale + change;
-                        const minval = Math.max(tokenscale - change, 0);
-
-                        if (token.combatMarker.pulse.value == undefined) token.combatMarker.pulse.value = minval;
-                        let adjust = (delta * dt);
-
-                        token.combatMarker.pulse.value = Math.max(token.combatMarker.pulse.value + (token.combatMarker.pulse.dir * adjust), 0);
-                        if (token.combatMarker.pulse.value > maxval) {
-                            token.combatMarker.pulse.value = (tokenscale + change) + ((tokenscale + change) - token.combatMarker.pulse.value);
-                            token.combatMarker.pulse.dir = -1;
-                        } else if (token.combatMarker.pulse.value < minval) {
-                            token.combatMarker.pulse.value = (tokenscale - change) + ((tokenscale - change) - token.combatMarker.pulse.value);
-                            token.combatMarker.pulse.dir = 1;
-                        }
-
-                        let perc = ((token.combatMarker.pulse.value - minval) / (maxval - minval));
-                        let ease = (perc < 0.5 ? 2 * perc * perc : 1 - Math.pow(-2 * perc + 2, 2) / 2);
-
-                        const size = (Math.max(token.w, token.h) * (minval + ((maxval - minval) * ease)));
-                        token.combatMarker.width = token.combatMarker.height = size;
-                    }
-                    else if (animation == 'fadeout') {
-                        let tokenscale = MonksCombatMarker.tokenHighlightScale(token);
-                        token.combatMarker.pulse.value = token.combatMarker.pulse.value + (delta * dt);
-                        let change = tokenscale / 6;
-                        if (token.combatMarker.pulse.value > tokenscale + change) {
-                            token.combatMarker.pulse.value = 0;
-                            token.combatMarker.alpha = 1
-                        } else if (token.combatMarker.pulse.value > tokenscale) {
-                            token.combatMarker.alpha = 1 - ((token.combatMarker.pulse.value - tokenscale) / change);
-                        }
-                        const size = (Math.max(token.w, token.h) * token.combatMarker.pulse.value);
-                        token.combatMarker.width = token.combatMarker.height = size;
-                        //token.combatMarker.alpha = 1 - (token.combatMarker.pulse.value / tokenscale);
-                    } else if (animation == 'fadein') {
-                        let tokenscale = MonksCombatMarker.tokenHighlightScale(token);
-                        token.combatMarker.pulse.value = token.combatMarker.pulse.value - (delta * dt);
-                        let change = tokenscale / 4;
-                        if (token.combatMarker.pulse.value > tokenscale - change) {
-                            token.combatMarker.alpha = ((tokenscale - token.combatMarker.pulse.value) / change);
-                        } else
-                            token.combatMarker.alpha = 1
-                        if (token.combatMarker.pulse.value < 0) {
-                            token.combatMarker.pulse.value = tokenscale;
-                            token.combatMarker.alpha = 0;
-                        }
-                        const size = (Math.max(token.w, token.h) * token.combatMarker.pulse.value);
-                        token.combatMarker.width = token.combatMarker.height = size;
-                        //token.combatMarker.alpha = (token.combatMarker.pulse.value / tokenscale);
-                    }
-                } catch (err) {
-                    // skip lost frames if the tile is being updated by the server
-                    error(err);
-                    //delete CombatMarker.turnMarkerAnim[key];
-                }
-            }
-        }
-    }
 }
 
 Hooks.once('init', MonksCombatMarker.init);
 Hooks.on("ready", MonksCombatMarker.ready);
 
-Hooks.on("updateSetting", (setting, data, options, userid) => {
+Hooks.on("initializeCombatConfiguration", (combatSettings) => {
+    MonksCombatMarker.registerAnimations(combatSettings);
+});
+
+Hooks.on("updateToken", (document, data, options, userId) => {
+    const token = document.object;
+    if (!token) return;
+    if (foundry.utils.hasProperty(data, "flags.monks-combat-marker"))
+        token.renderFlags.set({ refreshSize: true, refreshTurnMarker: true });
+    if (setting("token-highlight-remove") && (data.x !== undefined || data.y !== undefined)) {
+        MonksCombatMarker.suppressed.add(token.id);
+        token.renderFlags.set({ refreshTurnMarker: true });
+    }
+});
+
+Hooks.on("updateCombat", (combat, delta) => {
+    if (("turn" in delta) || ("round" in delta)) {
+        MonksCombatMarker.suppressed.clear();
+        // Core already refreshes old/new combatants; refresh any token we hid.
+        for (const t of canvas.tokens?.placeables ?? []) {
+            if (t.turnMarker) t.renderFlags.set({ refreshTurnMarker: true });
+        }
+    }
+});
+
+Hooks.on("updateCombatant", (combatant, data, options, userId) => {
+    if (("defeated" in data) && combatant.token?.object)
+        combatant.token.object.renderFlags.set({ refreshTurnMarker: true });
+});
+
+// Core fires this hook for both apply and remove of a status effect; the _refreshTurnMarker
+// wrapper re-evaluates visibility either way, so applying/removing the defeated status
+// (independent of the combat-tracker "defeated" toggle) needs to trigger a refresh too.
+Hooks.on("applyTokenStatusEffect", (token, statusId, active) => {
+    if (statusId === CONFIG.specialStatusEffects.DEFEATED)
+        token.renderFlags.set({ refreshTurnMarker: true });
+});
+
+Hooks.on("deleteCombat", () => MonksCombatMarker.suppressed.clear());
+
+/**
+ * Shared by "createSetting", "updateSetting", and "clientSettingChanged": a fresh world
+ * fires "createSetting" (not "updateSetting") on a setting's first-ever write, so the
+ * module-key guard, the `_setting` cache sync, and the marker refresh all need to run for
+ * all three hooks. Client-scoped settings (e.g. token-highlight-animate) never go through the
+ * Setting document workflow at all in v13 — ClientSettings#set writes directly to client
+ * storage and fires "clientSettingChanged" instead, so that hook is wired in too, with a
+ * `{ key }` shim standing in for the Setting document since only `.key` is used below.
+ */
+function onSettingChange(setting, data, options, userid) {
     if (setting.key.startsWith("monks-combat-marker")) {
         const key = setting.key.replace("monks-combat-marker.", "");
         if (MonksCombatMarker._setting.hasOwnProperty(key))
-            MonksCombatMarker._setting[key] = data.value;
-    }
-});
+            MonksCombatMarker._setting[key] = game.settings.get("monks-combat-marker", key);
 
-Hooks.on("updateCombatant", function (combatant, data, options, userId) {
-    const combat = combatant.parent;
-    if (combat && combat.started && combatant.token) {
-        //const combatant = combat.combatants.find((o) => o.id === data.id);
-        //let token = canvas.tokens.get(combatant.token._id);
-        let token = combatant.token.object;
-        MonksCombatMarker.toggleTurnMarker(token, token.id == combat.current.tokenId);
-    }
-});
+        if (key === "token-highlight-animate")
+            MonksCombatMarker.registerAnimations(CONFIG.Combat.settings);
 
-/**
- * Handle combatant delete
- */
-Hooks.on("deleteCombatant", function (combatant, data, options, userId) {
-    let combat = combatant.parent;
-    if (combat && combat.started && combatant.token) {
-        //token may have been deleted before the combatant
-        let token = combatant.token._object;
-        MonksCombatMarker.removeTurnMarker(token);
-    }
-});
-
-/**
- * Handle combatant added
- */
-Hooks.on("createCombatant", function (combatant, options, userId) {
-    let combat = combatant.parent;
-    if (combat && combat.started && combatant.token) {
-        //let combatant = combat.combatants.find((o) => o.id === data.id);
-        //let token = canvas.tokens.get(combatant.token._id);
-        let token = combatant.token.object;
-        MonksCombatMarker.toggleTurnMarker(token, token.id == combat.current.tokenId);
-    }
-});
-
-Hooks.on("updateToken", function (document, data, options, userid) {
-    let token = document.object;
-    if (!token)
-        return;
-
-    if (data.texture?.src != undefined ||
-        data.width != undefined ||
-        data.height != undefined ||
-        data.texture?.scaleX != undefined ||
-        data.texture?.scaleY != undefined ||
-        foundry.utils.getProperty(data, 'flags.monks-combat-marker.token-highlight-scale') != undefined ||
-        foundry.utils.getProperty(data, 'flags.monks-combat-marker.token-highlight') != undefined ||
-        foundry.utils.getProperty(data, 'flags.monks-combat-marker.token-combat-animation') != undefined ||
-        foundry.utils.getProperty(data, 'flags.monks-combat-marker.token-combat-animation-hostile') != undefined ||
-        foundry.utils.getProperty(data, 'flags.monks-combat-marker.token-combat-animation-neutral') != undefined) {
-        let activeCombats = game.combats.filter(c => {
-            return c?.scene?.id == game.scenes.viewed.id && c.started;
-        });
-        let activeTokens = activeCombats.map(c => { return c.current.tokenId });
-
-        if (activeTokens.includes(token?.id)) {
-            setTimeout(function () {
-                MonksCombatMarker.removeTurnMarker(token);
-                MonksCombatMarker.toggleTurnMarker(token, true);
-            }, 100);
+        if (canvas?.ready) {
+            for (const t of canvas.tokens.placeables) {
+                if (t.turnMarker) t.renderFlags.set({ refreshSize: true, refreshTurnMarker: true });
+            }
         }
     }
-    if (setting('token-highlight-remove') && (data.x != undefined || data.y != undefined)) {
-        token.preventMarker = true;
-        MonksCombatMarker.removeTurnMarker(token);
-    }
-});
+}
 
-Hooks.on("refreshToken", function (token) {
-    if (token?.combatMarker?.transform != undefined) {
-        token.combatMarker.position.set(token.x + (token.w / 2), token.y + (token.h / 2));
-        token.combatMarker.visible = token.combatMarker._visible && (!token._animation && token.isVisible && !MonksCombatMarker.isDefeated(token));
-    }
-});
+Hooks.on("createSetting", onSettingChange);
+Hooks.on("updateSetting", onSettingChange);
+Hooks.on("clientSettingChanged", (key, value, options) => onSettingChange({ key }, value, options));
 
-Hooks.on("sightRefresh", function () {
-    //clear all previous combat markers
-    MonksCombatMarker.clearTurnMarker();
+Hooks.on("renderTokenConfig", (app, element) => {
+    if (!game.user.isGM) return;
+    // AppV2 re-fires this hook on partial re-renders; bail if already injected.
+    if (element.querySelector('input[name="flags.monks-combat-marker.token-highlight-scale"]')) return;
+    const anchor = element.querySelector('.tab[data-tab="resources"] [name="turnMarker.mode"]')?.closest("fieldset");
+    if (!anchor) return;
 
-    //check for current combats
-    let activeCombats = game.combats.filter(c => {
-        return c?.scene?.id == canvas.scene.id && c.started;
+    const value = Number(app.token?.getFlag("monks-combat-marker", "token-highlight-scale") ?? setting("token-highlight-scale") ?? 1.5) || 1.5;
+    const group = document.createElement("div");
+    group.classList.add("form-group");
+    group.innerHTML = `
+        <label>${i18n("MonksCombatMarker.token-highlight-scale.name")}</label>
+        <div class="form-fields">
+            <input type="range" name="flags.monks-combat-marker.token-highlight-scale"
+                   min="0.2" max="3" step="0.05" value="${value}">
+            <span class="range-value">${value}</span>
+        </div>`;
+    group.querySelector("input").addEventListener("input", ev => {
+        group.querySelector(".range-value").textContent = ev.currentTarget.value;
     });
-
-    if (activeCombats.length) {
-        //add a combat marker for each active combatant
-        for (let combat of activeCombats) {
-            MonksCombatMarker.toggleTurnMarker(combat.combatant?.token?._object, true);
-        }
-    }
+    anchor.appendChild(group);
 });
 
-//check on the turn marker if the scene changes
-Hooks.on("canvasReady", function (canvas) {
-    //clear all previous combat markers
-    MonksCombatMarker.clearTurnMarker();
-
-    //check for current combats
-    let activeCombats = game.combats.filter(c => {
-        return c?.scene?.id == canvas.scene.id && c.started;
-    });
-
-    if (activeCombats.length) {
-        //add a combat marker for each active combatant
-        for (let combat of activeCombats) {
-            MonksCombatMarker.toggleTurnMarker(combat.combatant?.token?._object, true);
-        }
-    }
-});
-
-Hooks.on("deleteCombat", function (combat) {
-    //remove the combat highlight from any token in this combat
-    if (combat.started == true) {
-        for (let combatant of combat.combatants) {
-            let token = combatant.token; //canvas.tokens.get(combatant.token._id);
-            if (token)
-                MonksCombatMarker.removeTurnMarker(token._object);
-        }
-    }
-});
-
-Hooks.on("updateCombat", async function (combat, delta) {
-    if (combat.started) {
-        for (let combatant of combat.combatants) {
-            let token = combatant.token; //canvas.tokens.get(combatant.token.id);
-            delete token?._object?.preventMarker;
-            if (token)
-                MonksCombatMarker.toggleTurnMarker(token._object, token.id == combat?.current?.tokenId);
-        }
-    }
-});
-
-Hooks.on("renderTokenConfig", (app, html, data) => {
-    if (game.user.isGM) {
-        let fieldset = $('<fieldset>')
-            .addClass('monks-combat-marker')
-            .append($('<legend>').html(i18n("MonksCombatMarker.title")))
-            .insertAfter($('[name="alpha"]', html).closest('.form-group'));
-
-        let highlightscale = foundry.utils.getProperty(app?.object?.flags, "monks-combat-marker.token-highlight-scale") || setting("token-highlight-scale");
-        $('<div>')
-            .addClass('form-group')
-            .append($('<label>').html(i18n("MonksCombatMarker.token-highlight-scale.name")))
-            .append($('<div>').addClass('form-fields')
-                .append($('<input>').attr({ 'type': 'range', 'name': 'flags.monks-combat-marker.token-highlight-scale', 'min': '0.2', max: '3', step: "0.05" }).val(highlightscale))
-                .append($('<span>').addClass("range-value").html(highlightscale))
-            )
-            .appendTo(fieldset);
-
-        let tokenanimation = foundry.utils.getProperty(app?.object?.flags, "monks-combat-marker.token-combat-animation");
-        let animation = {
-            '': '',
-            'none': i18n("MonksCombatMarker.animation.none"),
-            'clockwise': i18n("MonksCombatMarker.animation.clockwise"),
-            'counterclockwise': i18n("MonksCombatMarker.animation.counterclockwise"),
-            'pulse': i18n("MonksCombatMarker.animation.pulse"),
-            'fadeout': i18n("MonksCombatMarker.animation.fadeout"),
-            'fadein': i18n("MonksCombatMarker.animation.fadein")
-        };
-        $('<div>')
-            .addClass('form-group')
-            .append($('<label>').html(i18n("MonksCombatMarker.token-combat-animation.name")))
-            .append($('<div>').addClass('form-fields')
-                .append($('<select>').attr({ 'name': 'flags.monks-combat-marker.token-combat-animation' }).append(Object.entries(animation).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")).val(tokenanimation))
-            )
-            .appendTo(fieldset);
-
-        let tokenhighlight = foundry.utils.getProperty(app?.object?.flags, "monks-combat-marker.token-highlight");
-        $('<div>')
-            .addClass('form-group')
-            .append($('<label>').html(i18n("MonksCombatMarker.token-highlight-picture.name")))
-            .append($('<div>').addClass('form-fields')
-                .append($('<file-picker>')
-                    .attr('name', 'flags.monks-combat-marker.token-highlight')
-                    .attr('type', "imagevideo")
-                    .attr('placeholder', 'path/image.png')
-                    .attr('value', tokenhighlight)
-                    .append($('<input>').addClass('image').attr({ 'type': 'text', 'placeholder': 'path/image.png' }).val(tokenhighlight))
-                    .append($('<button>').attr('data-tooltip', "Browse Files").attr('tabindex', "-1").attr('type', 'button').html('<i class="fa-solid fa-file-import fa-fw"></i>')
-                    .click(function (event) {
-                        const fp = new FilePicker({
-                            type: "imagevideo",
-                            current: $(event.currentTarget).next().val(),
-                            callback: path => {
-                                $(event.currentTarget).next().val(path);
-                            }
-                        });
-                        return fp.browse();
-                    })))
-                
-            )
-            .appendTo(fieldset);
-
-        app.setPosition();
-    }
-});
-
-Hooks.on("destroyToken", (token) => {
-    if (token.combatMarker) {
-        token.combatMarker.destroy();
-        delete token.combatMarker;
-    }
-});
-
-Hooks.on("drawRegionLayer", function (layer) {
-    layer.combatmarkers = layer.addChildAt(new PIXI.Container(), layer.children.length - 1);
-});
