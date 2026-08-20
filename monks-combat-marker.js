@@ -144,6 +144,14 @@ export class MonksCombatMarker {
                 this.alpha = s > (5 / 6) ? (1 - s) * 6 : 1;
             }
         });
+
+        patchFunc("foundry.canvas.placeables.Token.prototype._refreshSize", function (wrapped, ...args) {
+            wrapped.call(this, ...args);
+            if (this.turnMarker?.mesh) {
+                const scale = MonksCombatMarker.effectiveScale(this.document);
+                this.turnMarker.mesh.width = this.turnMarker.mesh.height = this.externalRadius * 2 * scale;
+            }
+        });
     }
 
     static async ready() {
@@ -228,6 +236,13 @@ export class MonksCombatMarker {
         return (token && (token.combatant && token.combatant.defeated) || !!token.actor?.statuses.has(CONFIG.specialStatusEffects.DEFEATED));
     }
 
+    static effectiveScale(tokenDoc) {
+        let scale = tokenDoc.getFlag("monks-combat-marker", "token-highlight-scale")
+            || setting("token-highlight-scale") || 1.5;
+        if (tokenDoc.texture.scaleX < 1) scale *= tokenDoc.texture.scaleX;   // parity with v12 behavior
+        return scale;
+    }
+
 }
 
 Hooks.once('init', MonksCombatMarker.init);
@@ -237,11 +252,32 @@ Hooks.on("initializeCombatConfiguration", (combatSettings) => {
     MonksCombatMarker.registerAnimations(combatSettings);
 });
 
-Hooks.on("updateSetting", (setting, data, options, userid) => {
+Hooks.on("updateToken", (document, data, options, userId) => {
+    const token = document.object;
+    if (!token) return;
+    if (foundry.utils.hasProperty(data, "flags.monks-combat-marker"))
+        token.renderFlags.set({ refreshSize: true, refreshTurnMarker: true });
+});
+
+/**
+ * Shared by both "createSetting" and "updateSetting": a fresh world fires "createSetting"
+ * (not "updateSetting") on a setting's first-ever write, so the module-key guard, the
+ * `_setting` cache sync, and the marker refresh all need to run for both hooks.
+ */
+function onSettingChange(setting, data, options, userid) {
     if (setting.key.startsWith("monks-combat-marker")) {
         const key = setting.key.replace("monks-combat-marker.", "");
         if (MonksCombatMarker._setting.hasOwnProperty(key))
             MonksCombatMarker._setting[key] = game.settings.get("monks-combat-marker", key);
+
+        if (canvas?.ready) {
+            for (const t of canvas.tokens.placeables) {
+                if (t.turnMarker) t.renderFlags.set({ refreshSize: true, refreshTurnMarker: true });
+            }
+        }
     }
-});
+}
+
+Hooks.on("createSetting", onSettingChange);
+Hooks.on("updateSetting", onSettingChange);
 
