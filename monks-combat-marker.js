@@ -51,6 +51,8 @@ export class MonksCombatMarker {
 
     static _drawingToken = null;
 
+    static suppressed = new Set();
+
     /** Spec resolution order: core CUSTOM > legacy module flags > module per-disposition settings > core world settings. */
     static effectiveDefaults(base, tokenDoc) {
         if (tokenDoc.turnMarker?.mode === CONST.TOKEN_TURN_MARKER_MODES.CUSTOM) return base;
@@ -151,6 +153,13 @@ export class MonksCombatMarker {
                 const scale = MonksCombatMarker.effectiveScale(this.document);
                 this.turnMarker.mesh.width = this.turnMarker.mesh.height = this.externalRadius * 2 * scale;
             }
+        });
+
+        patchFunc("foundry.canvas.placeables.Token.prototype._refreshTurnMarker", function (wrapped, ...args) {
+            wrapped.call(this, ...args);
+            if (!this.turnMarker) return;
+            const hide = MonksCombatMarker.suppressed.has(this.id) || MonksCombatMarker.isDefeated(this);
+            this.turnMarker.visible = !hide;
         });
     }
 
@@ -257,7 +266,28 @@ Hooks.on("updateToken", (document, data, options, userId) => {
     if (!token) return;
     if (foundry.utils.hasProperty(data, "flags.monks-combat-marker"))
         token.renderFlags.set({ refreshSize: true, refreshTurnMarker: true });
+    if (setting("token-highlight-remove") && (data.x !== undefined || data.y !== undefined)) {
+        MonksCombatMarker.suppressed.add(token.id);
+        token.renderFlags.set({ refreshTurnMarker: true });
+    }
 });
+
+Hooks.on("updateCombat", (combat, delta) => {
+    if (("turn" in delta) || ("round" in delta)) {
+        MonksCombatMarker.suppressed.clear();
+        // Core already refreshes old/new combatants; refresh any token we hid.
+        for (const t of canvas.tokens?.placeables ?? []) {
+            if (t.turnMarker) t.renderFlags.set({ refreshTurnMarker: true });
+        }
+    }
+});
+
+Hooks.on("updateCombatant", (combatant, data, options, userId) => {
+    if (("defeated" in data) && combatant.token?.object)
+        combatant.token.object.renderFlags.set({ refreshTurnMarker: true });
+});
+
+Hooks.on("deleteCombat", () => MonksCombatMarker.suppressed.clear());
 
 /**
  * Shared by both "createSetting" and "updateSetting": a fresh world fires "createSetting"

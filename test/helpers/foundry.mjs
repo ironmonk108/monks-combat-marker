@@ -125,12 +125,25 @@ export async function ensureFixtures(page) {
     ];
     for (const d of dispositions) {
       let actor = game.actors.getName(d.name);
-      if (!actor) actor = await getDocumentClass("Actor").create({ name: d.name, type: "npc" });
-      if (!scene.tokens.find(t => t.name === d.name)) {
+      // dnd5e gates canvas token movement on actor walk speed; a bare NPC actor
+      // defaults to 0 and would make every token.update({x/y}) a no-op (silently
+      // constrained away before the updateToken hook ever fires).
+      if (!actor) actor = await getDocumentClass("Actor").create({
+        name: d.name, type: "npc", system: { attributes: { movement: { walk: 30 } } }
+      });
+      else if (!actor.system.attributes?.movement?.walk)
+        await actor.update({ "system.attributes.movement.walk": 30 });
+      const existing = scene.tokens.find(t => t.name === d.name);
+      if (!existing) {
         await scene.createEmbeddedDocuments("Token", [{
           name: d.name, actorId: actor.id, x: d.x, y: 400,
           disposition: d.disposition, displayName: CONST.TOKEN_DISPLAY_MODES.ALWAYS
         }]);
+      } else if (existing.x !== d.x || existing.y !== 400) {
+        // Movement specs (TT-06) nudge tokens; pin them back to their canonical
+        // spot so repeated runs don't drift into a neighboring TT- token and
+        // get blocked by collision avoidance.
+        await existing.update({ x: d.x, y: 400 }, { animate: false, teleport: true });
       }
     }
   });
