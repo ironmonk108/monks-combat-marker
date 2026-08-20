@@ -1,6 +1,10 @@
 # Monk's Combat Marker
 Display an animated disc behind the token to indicate the current combatant's turn.  You can customise the animation, image that is display, size of the graphic, and speed of the animation.
 
+## Foundry v13/v14
+
+This module requires Foundry v13 or later. It is built on Foundry's native turn-marker system introduced in v13. Per-token marker configuration (image and animation overrides) has moved to the Token Config dialog's Resources tab. The lib-wrapper module is recommended for compatibility.
+
 ## Installation
 Simply use the install module screen within the FoundryVTT setup
 

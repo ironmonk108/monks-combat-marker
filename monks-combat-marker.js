@@ -296,7 +296,7 @@ Hooks.on("deleteCombat", () => MonksCombatMarker.suppressed.clear());
  * Shared by "createSetting", "updateSetting", and "clientSettingChanged": a fresh world
  * fires "createSetting" (not "updateSetting") on a setting's first-ever write, so the
  * module-key guard, the `_setting` cache sync, and the marker refresh all need to run for
- * both hooks. Client-scoped settings (e.g. token-highlight-animate) never go through the
+ * all three hooks. Client-scoped settings (e.g. token-highlight-animate) never go through the
  * Setting document workflow at all in v13 — ClientSettings#set writes directly to client
  * storage and fires "clientSettingChanged" instead, so that hook is wired in too, with a
  * `{ key }` shim standing in for the Setting document since only `.key` is used below.
