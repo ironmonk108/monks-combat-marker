@@ -119,6 +119,11 @@ export async function ensureFixtures(page) {
       });
     }
     if (!scene.active) await scene.activate();
+    // v14 worlds ship a pre-activated "Foundry Virtual Tabletop" onboarding scene;
+    // a freshly-joined client (every Playwright test opens a new session) keeps
+    // viewing that scene even once TT-Scene.active is true, so canvas.tokens.placeables
+    // stays empty until we explicitly switch this client's view.
+    if (canvas?.scene?.id !== scene.id) await scene.view();
     const dispositions = [
       { name: "TT-Friendly", disposition: 1, x: 300 },
       { name: "TT-Hostile", disposition: -1, x: 600 },
