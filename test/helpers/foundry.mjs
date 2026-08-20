@@ -45,13 +45,14 @@ export function ensureWorld() {
   const worldDir = path.join(FOUNDRY_DATA, "Data", "worlds", WORLD_ID);
   if (fs.existsSync(worldDir)) return;
   fs.mkdirSync(worldDir, { recursive: true });
+  const coreVersion = process.env.FOUNDRY_CORE_VERSION ?? "13.351";
   fs.writeFileSync(path.join(worldDir, "world.json"), JSON.stringify({
     id: WORLD_ID,
     title: "MCM Test",
     system: "dnd5e",
-    coreVersion: "13.351",
+    coreVersion,
     systemVersion: "5.3.3",
-    compatibility: { minimum: "13", verified: "13.351" },
+    compatibility: { minimum: "13", verified: coreVersion },
     description: "Dedicated world for the Monk's Combat Marker Playwright harness.",
     version: "1.0.0"
   }, null, 2));
