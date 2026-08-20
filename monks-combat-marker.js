@@ -75,6 +75,7 @@ export class MonksCombatMarker {
     static injectConfigGetter() {
         const proto = foundry.data.CombatConfiguration.prototype;
         const desc = Object.getOwnPropertyDescriptor(proto, "turnMarker");
+        if (!desc?.get) { error("CombatConfiguration#turnMarker getter not found; per-disposition defaults disabled"); return; }
         const original = desc.get;
         Object.defineProperty(proto, "turnMarker", {
             ...desc,
@@ -102,13 +103,17 @@ export class MonksCombatMarker {
         const spin = interval * 0.0573;      // legacy interval -> revolutions per minute
         const pulseSpeed = interval * 0.3;   // legacy interval -> pulses per minute
         const noPulse = { speed: 0, min: 1, max: 1 };
+        // interval === 0 means "no animation" (per spec); fadein/fadeout must not ramp
+        // over the mcmPeriod clamp's fallback rate when the user has selected speed 0 —
+        // omit mcmFade/mcmPeriod entirely so they behave as static markers.
+        const fadeKeys = dir => interval === 0 ? {} : { mcmFade: dir, mcmPeriod: Math.max(60000 / Math.max(pulseSpeed, 1), 500) };
         const anims = {
             "mcm-none": { label: "MonksCombatMarker.animation.none", config: { spin: 0, pulse: { ...noPulse } } },
             "mcm-clockwise": { label: "MonksCombatMarker.animation.clockwise", config: { spin, pulse: { ...noPulse } } },
             "mcm-counterclockwise": { label: "MonksCombatMarker.animation.counterclockwise", config: { spin: -spin, pulse: { ...noPulse } } },
             "mcm-pulse": { label: "MonksCombatMarker.animation.pulse", config: { spin: 0, pulse: { speed: pulseSpeed, min: 0.85, max: 1.15 } } },
-            "mcm-fadein": { label: "MonksCombatMarker.animation.fadein", config: { spin: 0, pulse: { ...noPulse }, mcmFade: "in", mcmPeriod: Math.max(60000 / Math.max(pulseSpeed, 1), 500) } },
-            "mcm-fadeout": { label: "MonksCombatMarker.animation.fadeout", config: { spin: 0, pulse: { ...noPulse }, mcmFade: "out", mcmPeriod: Math.max(60000 / Math.max(pulseSpeed, 1), 500) } }
+            "mcm-fadein": { label: "MonksCombatMarker.animation.fadein", config: { spin: 0, pulse: { ...noPulse }, ...fadeKeys("in") } },
+            "mcm-fadeout": { label: "MonksCombatMarker.animation.fadeout", config: { spin: 0, pulse: { ...noPulse }, ...fadeKeys("out") } }
         };
         for (const [id, data] of Object.entries(anims))
             combatSettings.addTurnMarkerAnimation(id, { id, ...data });
@@ -117,50 +122,60 @@ export class MonksCombatMarker {
     static init() {
         registerSettings();
 
-        MonksCombatMarker.injectConfigGetter();
+        try {
+            MonksCombatMarker.injectConfigGetter();
+        } catch (err) { error(err); }
 
-        patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.draw", async function (wrapped, ...args) {
-            // Config resolution inside draw() is synchronous (before its first await),
-            // so setting the context here and clearing in finally is safe even with
-            // concurrent draws — see spec "Getter-wrapping subtlety" risk.
-            MonksCombatMarker._drawingToken = this.token;
-            try { return await wrapped.call(this, ...args); }
-            finally { MonksCombatMarker._drawingToken = null; }
-        });
+        try {
+            patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.draw", async function (wrapped, ...args) {
+                // Config resolution inside draw() is synchronous (before its first await),
+                // so setting the context here and clearing in finally is safe even with
+                // concurrent draws — see spec "Getter-wrapping subtlety" risk.
+                MonksCombatMarker._drawingToken = this.token;
+                try { return await wrapped.call(this, ...args); }
+                finally { MonksCombatMarker._drawingToken = null; }
+            });
+        } catch (err) { error(err); }
 
-        patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.animate", function (wrapped, ...args) {
-            wrapped.call(this, ...args);
-            const fade = this.animation?.mcmFade;
-            if (!fade) return;
-            const period = this.animation.mcmPeriod ?? 4000;
-            const p = (canvas.app.ticker.lastTime % period) / period;   // 0..1 cycle progress
-            if (fade === "out") {
-                // Grow from nothing to 7/6 size; fade alpha out over the last sixth.
-                const s = p * (7 / 6);
-                this.scale.set(s);
-                this.alpha = s <= 1 ? 1 : Math.max(1 - ((s - 1) * 6), 0);
-            } else {
-                // Appear faded-in at full size, then shrink to nothing.
-                const s = 1 - p;
-                this.scale.set(s);
-                this.alpha = s > (5 / 6) ? (1 - s) * 6 : 1;
-            }
-        });
+        try {
+            patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.animate", function (wrapped, ...args) {
+                wrapped.call(this, ...args);
+                const fade = this.animation?.mcmFade;
+                if (!fade) return;
+                const period = this.animation.mcmPeriod ?? 4000;
+                const p = (canvas.app.ticker.lastTime % period) / period;   // 0..1 cycle progress
+                if (fade === "out") {
+                    // Grow from nothing to 7/6 size; fade alpha out over the last sixth.
+                    const s = p * (7 / 6);
+                    this.scale.set(s);
+                    this.alpha = s <= 1 ? 1 : Math.max(1 - ((s - 1) * 6), 0);
+                } else {
+                    // Appear faded-in at full size, then shrink to nothing.
+                    const s = 1 - p;
+                    this.scale.set(s);
+                    this.alpha = s > (5 / 6) ? (1 - s) * 6 : 1;
+                }
+            });
+        } catch (err) { error(err); }
 
-        patchFunc("foundry.canvas.placeables.Token.prototype._refreshSize", function (wrapped, ...args) {
-            wrapped.call(this, ...args);
-            if (this.turnMarker?.mesh) {
-                const scale = MonksCombatMarker.effectiveScale(this.document);
-                this.turnMarker.mesh.width = this.turnMarker.mesh.height = this.externalRadius * 2 * scale;
-            }
-        });
+        try {
+            patchFunc("foundry.canvas.placeables.Token.prototype._refreshSize", function (wrapped, ...args) {
+                wrapped.call(this, ...args);
+                if (this.turnMarker?.mesh) {
+                    const scale = MonksCombatMarker.effectiveScale(this.document);
+                    this.turnMarker.mesh.width = this.turnMarker.mesh.height = this.externalRadius * 2 * scale;
+                }
+            });
+        } catch (err) { error(err); }
 
-        patchFunc("foundry.canvas.placeables.Token.prototype._refreshTurnMarker", function (wrapped, ...args) {
-            wrapped.call(this, ...args);
-            if (!this.turnMarker) return;
-            const hide = MonksCombatMarker.suppressed.has(this.id) || MonksCombatMarker.isDefeated(this);
-            this.turnMarker.visible = !hide;
-        });
+        try {
+            patchFunc("foundry.canvas.placeables.Token.prototype._refreshTurnMarker", function (wrapped, ...args) {
+                wrapped.call(this, ...args);
+                if (!this.turnMarker) return;
+                const hide = MonksCombatMarker.suppressed.has(this.id) || MonksCombatMarker.isDefeated(this);
+                this.turnMarker.visible = !hide;
+            });
+        } catch (err) { error(err); }
     }
 
     static async ready() {
@@ -288,6 +303,14 @@ Hooks.on("updateCombat", (combat, delta) => {
 Hooks.on("updateCombatant", (combatant, data, options, userId) => {
     if (("defeated" in data) && combatant.token?.object)
         combatant.token.object.renderFlags.set({ refreshTurnMarker: true });
+});
+
+// Core fires this hook for both apply and remove of a status effect; the _refreshTurnMarker
+// wrapper re-evaluates visibility either way, so applying/removing the defeated status
+// (independent of the combat-tracker "defeated" toggle) needs to trigger a refresh too.
+Hooks.on("applyTokenStatusEffect", (token, statusId, active) => {
+    if (statusId === CONFIG.specialStatusEffects.DEFEATED)
+        token.renderFlags.set({ refreshTurnMarker: true });
 });
 
 Hooks.on("deleteCombat", () => MonksCombatMarker.suppressed.clear());
