@@ -64,10 +64,10 @@
     "monks-combat-marker.js",
     "settings.js"
   ],
-  "url": "https://github.com/bularzik/monks-combat-marker",
-  "download": "https://github.com/bularzik/monks-combat-marker/releases/download/13.01/module.zip",
-  "manifest": "https://github.com/bularzik/monks-combat-marker/releases/latest/download/module.json",
-  "bugs": "https://github.com/bularzik/monks-combat-marker/issues",
+  "url": "https://github.com/ironmonk88/monks-combat-marker",
+  "download": "https://github.com/ironmonk88/monks-combat-marker/archive/13.01.zip",
+  "manifest": "https://github.com/ironmonk88/monks-combat-marker/releases/latest/download/module.json",
+  "bugs": "https://github.com/ironmonk88/monks-combat-marker/issues",
   "id": "monks-combat-marker",
   "compatibility": {
     "minimum": "13",
