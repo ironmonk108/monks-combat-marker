@@ -311,3 +311,27 @@ function onSettingChange(setting, data, options, userid) {
 Hooks.on("createSetting", onSettingChange);
 Hooks.on("updateSetting", onSettingChange);
 
+Hooks.on("renderTokenConfig", (app, element) => {
+    if (!game.user.isGM) return;
+    // AppV2 re-fires this hook on partial re-renders; bail if already injected.
+    if (element.querySelector('input[name="flags.monks-combat-marker.token-highlight-scale"]')) return;
+    const anchor = element.querySelector('.tab[data-tab="resources"] [name="turnMarker.mode"]')?.closest("fieldset");
+    if (!anchor) return;
+
+    const value = app.token?.getFlag("monks-combat-marker", "token-highlight-scale")
+        ?? setting("token-highlight-scale") ?? 1.5;
+    const group = document.createElement("div");
+    group.classList.add("form-group");
+    group.innerHTML = `
+        <label>${i18n("MonksCombatMarker.token-highlight-scale.name")}</label>
+        <div class="form-fields">
+            <input type="range" name="flags.monks-combat-marker.token-highlight-scale"
+                   min="0.2" max="3" step="0.05" value="${value}">
+            <span class="range-value">${value}</span>
+        </div>`;
+    group.querySelector("input").addEventListener("input", ev => {
+        group.querySelector(".range-value").textContent = ev.currentTarget.value;
+    });
+    anchor.appendChild(group);
+});
+
