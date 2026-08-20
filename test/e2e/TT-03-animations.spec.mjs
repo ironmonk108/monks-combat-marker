@@ -22,12 +22,22 @@ test.describe("TT-03: module animations", () => {
     await ensureModulesEnabled(page);
     await ensureFixtures(page);
     // Point core's world default animation at the module fadeout.
+    // Since Task 5, MonksCombatMarker.effectiveDefaults() lets the module's own
+    // per-disposition animation setting (default "clockwise", non-empty) outrank
+    // this core-level default for any token not in CUSTOM mode. TT-Friendly is the
+    // active combatant here, so also set the module's friendly-disposition legacy
+    // animation setting to "fadeout" so the resolved animation is actually mcm-fadeout.
     await page.evaluate(async () => {
       const cfg = game.settings.get("core", "combatTrackerConfig");
       cfg.turnMarker = { ...cfg.turnMarker, enabled: true, animation: "mcm-fadeout" };
       await game.settings.set("core", "combatTrackerConfig", cfg);
+      await game.settings.set("monks-combat-marker", "token-combat-animation", "fadeout");
     });
     await startCombat(page);
+    // The turn marker's first draw can land mid-flight of the config-getter/redraw
+    // sequence (injected via MonksCombatMarker.injectConfigGetter/draw wrapper); give
+    // it one more beat to settle before sampling so the animation is fully resolved.
+    await page.waitForTimeout(300);
     // mcmPeriod for this animation is 2000ms and alpha only dips below 1 in the
     // last ~1/7 of the cycle (~285ms window). Sample finer than that window and
     // for longer than a full period so the dip is reliably captured.
@@ -47,6 +57,7 @@ test.describe("TT-03: module animations", () => {
       const cfg = game.settings.get("core", "combatTrackerConfig");
       cfg.turnMarker = { ...cfg.turnMarker, animation: "spin" };
       await game.settings.set("core", "combatTrackerConfig", cfg);
+      await game.settings.set("monks-combat-marker", "token-combat-animation", "clockwise");
     });
     await endCombats(page);
   });

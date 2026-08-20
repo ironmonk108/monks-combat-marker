@@ -49,6 +49,43 @@ export let patchFunc = (prop, func, type = "WRAPPER") => {
 export class MonksCombatMarker {
     static _setting = {};
 
+    static _drawingToken = null;
+
+    /** Spec resolution order: core CUSTOM > legacy module flags > module per-disposition settings > core world settings. */
+    static effectiveDefaults(base, tokenDoc) {
+        if (tokenDoc.turnMarker?.mode === CONST.TOKEN_TURN_MARKER_MODES.CUSTOM) return base;
+        const bydispo = (friendly, hostile, neutral) =>
+            tokenDoc.disposition === 1 ? friendly : tokenDoc.disposition === -1 ? hostile : neutral;
+        const flagSrc = tokenDoc.getFlag("monks-combat-marker", "token-highlight");
+        const flagAnim = tokenDoc.getFlag("monks-combat-marker", "token-combat-animation");
+        const src = flagSrc
+            || bydispo(setting("token-highlight-picture"), setting("token-highlight-picture-hostile"), setting("token-highlight-picture-neutral"))
+            || base.src;
+        const legacyAnim = flagAnim
+            || bydispo(setting("token-combat-animation"), setting("token-combat-animation-hostile"), setting("token-combat-animation-neutral"));
+        const animation = MonksCombatMarker.LEGACY_ANIMATION_MAP[legacyAnim] ?? legacyAnim ?? base.animation;
+        let resolvedSrc = src;
+        if (resolvedSrc?.startsWith("modules/monks-combat-marker/markers/marker") && resolvedSrc.endsWith("png"))
+            resolvedSrc = resolvedSrc.substring(0, resolvedSrc.length - 3) + "webp";
+        return { ...base, src: resolvedSrc, animation };
+    }
+
+    static injectConfigGetter() {
+        const proto = foundry.data.CombatConfiguration.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, "turnMarker");
+        const original = desc.get;
+        Object.defineProperty(proto, "turnMarker", {
+            ...desc,
+            get() {
+                const base = original.call(this);
+                const token = MonksCombatMarker._drawingToken;
+                if (!token) return base;
+                try { return MonksCombatMarker.effectiveDefaults(base, token.document); }
+                catch (err) { error(err); return base; }
+            }
+        });
+    }
+
     static LEGACY_ANIMATION_MAP = {
         none: "mcm-none",
         clockwise: "mcm-clockwise",
@@ -77,6 +114,17 @@ export class MonksCombatMarker {
 
     static init() {
         registerSettings();
+
+        MonksCombatMarker.injectConfigGetter();
+
+        patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.draw", async function (wrapped, ...args) {
+            // Config resolution inside draw() is synchronous (before its first await),
+            // so setting the context here and clearing in finally is safe even with
+            // concurrent draws — see spec "Getter-wrapping subtlety" risk.
+            MonksCombatMarker._drawingToken = this.token;
+            try { return await wrapped.call(this, ...args); }
+            finally { MonksCombatMarker._drawingToken = null; }
+        });
 
         patchFunc("foundry.canvas.placeables.tokens.TokenTurnMarker.prototype.animate", function (wrapped, ...args) {
             wrapped.call(this, ...args);
@@ -193,7 +241,7 @@ Hooks.on("updateSetting", (setting, data, options, userid) => {
     if (setting.key.startsWith("monks-combat-marker")) {
         const key = setting.key.replace("monks-combat-marker.", "");
         if (MonksCombatMarker._setting.hasOwnProperty(key))
-            MonksCombatMarker._setting[key] = data.value;
+            MonksCombatMarker._setting[key] = game.settings.get("monks-combat-marker", key);
     }
 });
 
