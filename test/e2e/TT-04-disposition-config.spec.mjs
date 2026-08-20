@@ -4,8 +4,13 @@ import { loginGM, ensureModulesEnabled, ensureFixtures, startCombat, endCombats 
 async function markerSrcOf(page, tokenName) {
   return page.evaluate(async (name) => {
     const token = canvas.tokens.placeables.find(t => t.name === name);
-    // Advance combat until this token is active.
-    while (game.combat.combatant?.token?.object !== token) await game.combat.nextTurn();
+    // Advance combat until this token is active. A brief pause between calls avoids
+    // a race where game.combat reads transiently null mid round/turn-advance socket
+    // round-trip on rapid back-to-back nextTurn() calls (observed on Foundry v14).
+    while (game.combat?.combatant?.token?.object !== token) {
+      await game.combat.nextTurn();
+      await new Promise(r => setTimeout(r, 250));
+    }
     await new Promise(r => setTimeout(r, 800));   // let the marker redraw
     return token.turnMarker?.mesh?.texture?.baseTexture?.resource?.src ?? null;
   }, tokenName);
