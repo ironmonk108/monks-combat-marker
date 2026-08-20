@@ -189,11 +189,14 @@ export class MonksCombatMarker {
             return value;
         }
         let setSetting = async function (name) {
-            let oldChange = game.settings.settings.get(`monks-combat-marker.${name}`).onChange;
-            game.settings.settings.get(`monks-combat-marker.${name}`).onChange = null;
+            const markerSetting = game.settings.settings.get(`monks-combat-marker.${name}`);
+            if (!markerSetting) return;
+            if (!game.settings.storage.get("world")?.getSetting?.(`monks-little-details.${name}`)) return;
+            const oldChange = markerSetting.onChange;
+            markerSetting.onChange = null;
             let value = swapFilename(game.settings.get("monks-little-details", name), name);
             await game.settings.set("monks-combat-marker", name, value);
-            game.settings.settings.get(`monks-combat-marker.${name}`).onChange = oldChange;
+            markerSetting.onChange = oldChange;
         }
 
         await setSetting("token-highlight-remove");
@@ -290,15 +293,22 @@ Hooks.on("updateCombatant", (combatant, data, options, userId) => {
 Hooks.on("deleteCombat", () => MonksCombatMarker.suppressed.clear());
 
 /**
- * Shared by both "createSetting" and "updateSetting": a fresh world fires "createSetting"
- * (not "updateSetting") on a setting's first-ever write, so the module-key guard, the
- * `_setting` cache sync, and the marker refresh all need to run for both hooks.
+ * Shared by "createSetting", "updateSetting", and "clientSettingChanged": a fresh world
+ * fires "createSetting" (not "updateSetting") on a setting's first-ever write, so the
+ * module-key guard, the `_setting` cache sync, and the marker refresh all need to run for
+ * both hooks. Client-scoped settings (e.g. token-highlight-animate) never go through the
+ * Setting document workflow at all in v13 — ClientSettings#set writes directly to client
+ * storage and fires "clientSettingChanged" instead, so that hook is wired in too, with a
+ * `{ key }` shim standing in for the Setting document since only `.key` is used below.
  */
 function onSettingChange(setting, data, options, userid) {
     if (setting.key.startsWith("monks-combat-marker")) {
         const key = setting.key.replace("monks-combat-marker.", "");
         if (MonksCombatMarker._setting.hasOwnProperty(key))
             MonksCombatMarker._setting[key] = game.settings.get("monks-combat-marker", key);
+
+        if (key === "token-highlight-animate")
+            MonksCombatMarker.registerAnimations(CONFIG.Combat.settings);
 
         if (canvas?.ready) {
             for (const t of canvas.tokens.placeables) {
@@ -310,6 +320,7 @@ function onSettingChange(setting, data, options, userid) {
 
 Hooks.on("createSetting", onSettingChange);
 Hooks.on("updateSetting", onSettingChange);
+Hooks.on("clientSettingChanged", (key, value, options) => onSettingChange({ key }, value, options));
 
 Hooks.on("renderTokenConfig", (app, element) => {
     if (!game.user.isGM) return;
@@ -318,8 +329,7 @@ Hooks.on("renderTokenConfig", (app, element) => {
     const anchor = element.querySelector('.tab[data-tab="resources"] [name="turnMarker.mode"]')?.closest("fieldset");
     if (!anchor) return;
 
-    const value = app.token?.getFlag("monks-combat-marker", "token-highlight-scale")
-        ?? setting("token-highlight-scale") ?? 1.5;
+    const value = Number(app.token?.getFlag("monks-combat-marker", "token-highlight-scale") ?? setting("token-highlight-scale") ?? 1.5) || 1.5;
     const group = document.createElement("div");
     group.classList.add("form-group");
     group.innerHTML = `
